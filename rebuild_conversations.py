@@ -1246,6 +1246,88 @@ def extract_title_from_conversation_db(db_path):
     return format_prompt_title(extract_prompt_from_conversation_db(db_path))
 
 
+_UUID_BYTES_RE = re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def get_parent_ref_cascade_id(db_path):
+    """
+    Read the canonical cascade UUID from the parent_references table if present.
+    Returns the referenced cascade UUID (field 6) or None.
+    """
+    if not db_path or not db_path.lower().endswith(".db") or not os.path.isfile(db_path):
+        return None
+    conn = None
+    try:
+        conn = _open_sqlite_readonly(db_path)
+        tbl = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='parent_references'"
+        ).fetchone()
+        if not tbl:
+            return None
+        row = conn.execute("SELECT * FROM parent_references LIMIT 1").fetchone()
+        if row and len(row) >= 2:
+            blob = row[1]
+            if isinstance(blob, memoryview):
+                blob = blob.tobytes()
+            if isinstance(blob, (bytes, bytearray)):
+                uuids = _UUID_BYTES_RE.findall(blob)
+                if len(uuids) >= 2:
+                    return uuids[1].decode("utf-8", errors="ignore")
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            conn.close()
+    return None
+
+
+def deduplicate_branch_conversations(conv_catalog, existing_titles=None):
+    """
+    Filter out duplicate branch/fork .db copies that share the same
+    parent_references cascade ID and identical title/first prompt.
+    Keeps the canonical conversation (cid == ref_cid) or newest/largest entry.
+    """
+    if not conv_catalog:
+        return conv_catalog, 0
+    existing_titles = existing_titles or {}
+    groups = {}
+    for cid, path in conv_catalog.items():
+        if not path.lower().endswith(".db"):
+            continue
+        ref_cid = get_parent_ref_cascade_id(path)
+        if not ref_cid:
+            continue
+        title = existing_titles.get(cid)
+        if not title or title.startswith("Conversation "):
+            title = extract_title_from_conversation_db(path)
+        if not title:
+            continue
+        groups.setdefault((ref_cid, title), []).append(cid)
+
+    to_drop = set()
+    for (ref_cid, _), cids in groups.items():
+        if len(cids) <= 1:
+            continue
+        if ref_cid in cids:
+            keeper = ref_cid
+        else:
+            keeper = max(
+                cids,
+                key=lambda c: (
+                    inspect_conversation_db(conv_catalog[c])[0],
+                    os.path.getmtime(conv_catalog[c]) if os.path.exists(conv_catalog[c]) else 0,
+                ),
+            )
+        for c in cids:
+            if c != keeper:
+                to_drop.add(c)
+
+    if not to_drop:
+        return conv_catalog, 0
+    filtered = {cid: path for cid, path in conv_catalog.items() if cid not in to_drop}
+    return filtered, len(to_drop)
+
+
 def inspect_conversation_db(db_path):
     """
     Return (step_count, max_idx) from an existing conversation SQLite database.
@@ -1933,6 +2015,19 @@ def main():
                 print(f"    [SYNC] {cid_short}: {src} ({src_steps:,} steps) -> {dst} (new)")
         print()
 
+    # ── Preserve existing metadata ──────────────────────────────────────────
+
+    print("  Reading existing metadata from database(s)...")
+    for db_path in DB_PATHS:
+        app_name = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(db_path))))
+        print(f"    {app_name}: {db_path}")
+    existing_titles, existing_inner_blobs = extract_existing_metadata_from_paths(DB_PATHS)
+    ws_count = sum(1 for v in existing_inner_blobs.values()
+                   if extract_workspace_hint(v))
+    print(f"  Found {len(existing_titles)} existing titles to preserve")
+    print(f"  Found {ws_count} conversations with workspace metadata")
+    print()
+
     # ── Discover conversations (multi-folder merge with dedup) ───────────
 
     conv_catalog = _collect_all_conversations()
@@ -1940,6 +2035,10 @@ def main():
     if not conv_catalog:
         print("  No conversations found on disk. Nothing to fix.")
         return 0
+
+    conv_catalog, dropped_branches = deduplicate_branch_conversations(conv_catalog, existing_titles)
+    if dropped_branches:
+        print(f"  Filtered {dropped_branches} duplicate branch conversation(s)")
 
     # Cache effective timestamps (epoch_seconds, is_exact_db_time)
     effective_timestamps = {
@@ -1963,19 +2062,6 @@ def main():
         folder_name = os.path.basename(os.path.dirname(d))  # antigravity-ide, antigravity, etc.
         print(f"    {folder_name}: {c} conversation(s)")
     print(f"  Found {len(conversation_ids)} unique conversations across all folders")
-    print()
-
-    # ── Preserve existing metadata ──────────────────────────────────────────
-
-    print("  Reading existing metadata from database(s)...")
-    for db_path in DB_PATHS:
-        app_name = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(db_path))))
-        print(f"    {app_name}: {db_path}")
-    existing_titles, existing_inner_blobs = extract_existing_metadata_from_paths(DB_PATHS)
-    ws_count = sum(1 for v in existing_inner_blobs.values()
-                   if extract_workspace_hint(v))
-    print(f"  Found {len(existing_titles)} existing titles to preserve")
-    print(f"  Found {ws_count} conversations with workspace metadata")
     print()
 
     # ── Scan conversations ──────────────────────────────────────────────────
